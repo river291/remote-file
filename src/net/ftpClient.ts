@@ -380,6 +380,11 @@ export class FtpClient implements RemoteClient {
       const timer = setTimeout(() => {
         const i = this.replyResolvers.findIndex((w) => w.timer === timer);
         if (i >= 0) this.replyResolvers.splice(i, 1);
+        // 服务器连应答都不回了，这条控制连接已经不可信 —— 直接销毁。
+        // 否则后续命令会继续发到死连接上，一个接一个地等到超时；
+        // 上层（connection.ts）看到连接断了会重连，这比干等快得多。
+        // 实测有的 FTP 服务器（Pure-FTPd）收到 EPSV 之后就再也不回任何东西。
+        this.socket?.destroy();
         reject(new RemoteError(`等待服务器应答超时（${timeoutMs}ms）。`));
       }, timeoutMs);
       timer.unref?.();
@@ -456,15 +461,17 @@ export class FtpClient implements RemoteClient {
     if (this.opt.mode === 'passive') {
       let host = controlRemote;
       let port = 0;
-      try {
-        const epsv = await this.command('EPSV');
-        const m = /\((.)\1\1(\d+)\1\)/.exec(epsv.text);
-        if (epsv.code === 229 && m) {
-          port = Number(m[2]);
-        } else {
-          throw new Error('EPSV 不可用');
-        }
-      } catch {
+
+      // 用哪个命令进被动模式：
+      //  - IPv4 **优先 PASV**：它是 RFC 959 的基础命令，所有服务器都必须支持。
+      //    而 EPSV 是 RFC 2428 的扩展，实测有服务器（Pure-FTPd）收到 EPSV 之后
+      //    整个会话就不再回任何应答 —— 连 NOOP 都不回，只能干等超时，
+      //    表现就是"能登录、但列目录永远失败"。
+      //  - IPv6 **只能用 EPSV**：PASV 的应答格式（127,0,0,1,p1,p2）存不下 IPv6 地址。
+      const remoteIp = controlRemote.replace(/^::ffff:/i, '');
+      const preferEpsv = !net.isIPv4(remoteIp);
+
+      const usePasv = async (): Promise<void> => {
         const pasv = await this.command('PASV');
         const m = /\((\d+),(\d+),(\d+),(\d+),(\d+),(\d+)\)/.exec(pasv.text);
         if (pasv.code !== 227 || !m) {
@@ -473,6 +480,26 @@ export class FtpClient implements RemoteClient {
         const reported = `${m[1]}.${m[2]}.${m[3]}.${m[4]}`;
         if (this.opt.trustPasvHost && reported !== '0.0.0.0') host = reported;
         port = Number(m[5]) * 256 + Number(m[6]);
+      };
+
+      const useEpsv = async (): Promise<void> => {
+        const epsv = await this.command('EPSV');
+        const m = /\((.)\1\1(\d+)\1\)/.exec(epsv.text);
+        if (epsv.code !== 229 || !m) {
+          throw new RemoteError(`服务器没有返回可用的 EPSV 端口：${epsv.text}`);
+        }
+        port = Number(m[2]);
+      };
+
+      try {
+        if (preferEpsv) await useEpsv();
+        else await usePasv();
+      } catch (err) {
+        // 超时的话控制连接已经被销毁（服务器可能整个会话都不吭声了），
+        // 这时再发另一个命令只是多等一个超时周期 —— 直接把问题抛出去。
+        if (!this.isConnected()) throw err;
+        if (preferEpsv) await usePasv();
+        else await useEpsv();
       }
       if (!port) throw new RemoteError('服务器没有返回有效的被动模式端口。');
 

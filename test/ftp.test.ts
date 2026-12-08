@@ -319,6 +319,75 @@ test('登录失败会给出可读的中文错误', async () => {
 
 // ─────────────────── 复现真实服务器的不规范时序 ───────────────────
 
+test('FTP：服务器收到 EPSV 就整个会话装死时，改用 PASV 也能列出目录', async () => {
+  // 复现真实场景（某台配置有问题的 Pure-FTPd）：
+  //   IPv4 下先发 EPSV → 服务器一个字节都不回，之后连 NOOP 都装死，
+  //   于是回退发的 PASV 也超时 → 「能登录，但列目录永远失败」。
+  // 正确做法：IPv4 优先用 PASV（RFC 959 基础命令），压根不碰 EPSV。
+  const server = await startScriptedFtpServer(
+    (ctx) => {
+      if (/^MLSD/i.test(ctx.command)) {
+        ctx.say('500 MLSD not understood');
+        return;
+      }
+      if (/^LIST/i.test(ctx.command)) {
+        void ctx.sendData('-rw-r--r--    1 user   group        5 Jan  1 00:00 index.php\r\n');
+      }
+    },
+    { epsvDeadSession: true, pasvWorks: true },
+  );
+
+  const client = newClient(server.port, { mode: 'passive', connectTimeout: 1500 });
+
+  try {
+    await client.connect();
+    const entries = await client.list('/');
+    assert.deepEqual(
+      entries.map((e) => e.name),
+      ['index.php'],
+      '应该能正常列出目录',
+    );
+    assert.ok(
+      !server.commands.some((c) => /^EPSV/i.test(c)),
+      `IPv4 连接不该先发 EPSV（会让服务器把会话卡死），实际命令：${JSON.stringify(server.commands)}`,
+    );
+    assert.ok(
+      server.commands.some((c) => /^PASV/i.test(c)),
+      `IPv4 下应该用 PASV 进被动模式，实际命令：${JSON.stringify(server.commands)}`,
+    );
+  } finally {
+    await client.end().catch(() => undefined);
+    await server.close();
+  }
+});
+
+test('FTP：PASV 被明确拒绝（5xx）时才回退到 EPSV', async () => {
+  // 默认的脚本服务器就是「PASV 回 500、EPSV 正常」这种老式服务器，
+  // 正好用来验证回退方向没写反。
+  const server = await startScriptedFtpServer((ctx) => {
+    if (/^MLSD/i.test(ctx.command)) {
+      ctx.say('500 MLSD not understood');
+      return;
+    }
+    if (/^LIST/i.test(ctx.command)) {
+      void ctx.sendData('-rw-r--r--    1 user   group        5 Jan  1 00:00 index.php\r\n');
+    }
+  });
+
+  const client = newClient(server.port, { mode: 'passive', connectTimeout: 1500 });
+
+  try {
+    await client.connect();
+    const entries = await client.list('/');
+    assert.deepEqual(entries.map((e) => e.name), ['index.php']);
+    assert.ok(server.commands.some((c) => /^PASV/i.test(c)), '应该先试过 PASV');
+    assert.ok(server.commands.some((c) => /^EPSV/i.test(c)), 'PASV 被拒后应该回退到 EPSV');
+  } finally {
+    await client.end().catch(() => undefined);
+    await server.close();
+  }
+});
+
 test('FTP：主动模式下数据连接卡住时，给出「改用被动模式」的提示，且不再退化成 LIST 多等一轮', async () => {
   // 复现用户日志里的场景：主动模式下服务器接受了 PORT，回了 150，
   // 然后因为 NAT 原因数据连接再也拿不到东西，也等不到结束应答。

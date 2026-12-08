@@ -43,6 +43,17 @@ export interface ScriptedFtpOptions {
    * 不指定时服务器会真的开一个临时监听。
    */
   epsvPort?: number;
+  /**
+   * 收到 EPSV 之后**不再回任何应答**，模拟某些真实服务器
+   * （如配置有问题的 Pure-FTPd）收到 EPSV 就整条会话卡死的行为。
+   * 用来验证客户端会改用 PASV，而不是干等两个超时周期。
+   */
+  epsvDeadSession?: boolean;
+  /**
+   * 让 PASV 也真的开监听并回 227。
+   * 默认回 `500 use EPSV`（逼客户端走 EPSV），打开后模拟"只支持 PASV"的老服务器。
+   */
+  pasvWorks?: boolean;
 }
 
 const FEAT_REPLY = ['211-Extensions supported:', ' MLST type*;size*;modify*;', ' MLSD', '211 End'];
@@ -63,6 +74,8 @@ export async function startScriptedFtpServer(
     let buffer = '';
     let dataSocket: net.Socket | null = null;
     let dataWaiter: ((s: net.Socket | null) => void) | null = null;
+    /** 会话是否已经"装死"：之后收到的命令一律无视（服务器不回任何东西）。 */
+    let dead = false;
 
     const waitForData = (timeoutMs = 1000): Promise<net.Socket | null> =>
       new Promise((resolve) => {
@@ -78,7 +91,9 @@ export async function startScriptedFtpServer(
 
     const context: ScriptedFtpContext = {
       command: '',
-      say: (line) => socket.write(line + '\r\n'),
+      say: (line) => {
+        if (!dead) socket.write(line + '\r\n');
+      },
       get dataConnected() {
         return !!dataSocket;
       },
@@ -101,7 +116,28 @@ export async function startScriptedFtpServer(
       waitForData: async () => !!(await waitForData()),
     };
 
+    /** 开一个临时被动监听，并把端口按给定格式报出去。 */
+    const openPassive = async (): Promise<number> => {
+      const pasv = net.createServer();
+      servers.add(pasv);
+      pasv.once('error', () => undefined);
+      await new Promise<void>((resolve) => pasv.listen(0, '127.0.0.1', () => resolve()));
+      const addr = pasv.address();
+      const pasvPort = typeof addr === 'object' && addr ? addr.port : 0;
+      pasv.once('connection', (s) => {
+        sockets.add(s);
+        s.on('error', () => undefined);
+        dataSocket = s;
+        dataWaiter?.(s);
+        dataWaiter = null;
+        pasv.close();
+        servers.delete(pasv);
+      });
+      return pasvPort;
+    };
+
     const handle = async (line: string): Promise<void> => {
+      if (dead) return;
       const upper = line.toUpperCase();
       commands.push(line);
 
@@ -114,30 +150,24 @@ export async function startScriptedFtpServer(
       if (upper.startsWith('TYPE')) return context.say('200 Type set to I');
       // 被动模式：开一个临时监听并把端口报回去
       if (upper.startsWith('EPSV')) {
+        // 模拟"收到 EPSV 就整个会话装死"的服务器
+        if (options.epsvDeadSession) {
+          dead = true;
+          return;
+        }
         if (options.epsvPort !== undefined) {
           context.say(`229 Entering Extended Passive Mode (|||${options.epsvPort}|)`);
           return;
         }
-        const pasv = net.createServer();
-        servers.add(pasv);
-        pasv.once('error', () => undefined);
-        await new Promise<void>((resolve) => pasv.listen(0, '127.0.0.1', () => resolve()));
-        const addr = pasv.address();
-        const pasvPort = typeof addr === 'object' && addr ? addr.port : 0;
+        const pasvPort = await openPassive();
         context.say(`229 Entering Extended Passive Mode (|||${pasvPort}|)`);
-        pasv.once('connection', (s) => {
-          sockets.add(s);
-          s.on('error', () => undefined);
-          dataSocket = s;
-          dataWaiter?.(s);
-          dataWaiter = null;
-          pasv.close();
-          servers.delete(pasv);
-        });
         return;
       }
       if (upper.startsWith('PASV')) {
-        return context.say('500 use EPSV');
+        if (!options.pasvWorks) return context.say('500 use EPSV');
+        const pasvPort = await openPassive();
+        context.say(`227 Entering Passive Mode (127,0,0,1,${Math.floor(pasvPort / 256)},${pasvPort % 256})`);
+        return;
       }
       // 故意不支持 EPRT，逼客户端走 PORT（和用户那台服务器一样）
       if (upper.startsWith('EPRT')) return context.say('500 EPRT not understood');
